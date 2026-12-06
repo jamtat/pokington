@@ -1166,3 +1166,207 @@ async fn explicit_native_protocol_overrides_picker_selection() {
     assert_eq!((code, stdout.as_str()), (1, ""));
     assert!(stderr.contains("terminal stdin and stdout"));
 }
+
+#[tokio::test]
+async fn zellij_placement_requires_kitty_detection_or_an_explicit_kitty_override() {
+    use pokington::inline_image::KittyPlacement;
+    use ratatui_image::picker::{Picker, ProtocolType};
+
+    let temp = Temp::new().unwrap();
+    let store = temp.install().unwrap();
+    install_artwork(&store).unwrap();
+    for placement in [KittyPlacement::Unicode, KittyPlacement::Standard] {
+        for (protocol, mode, forced, marker) in [
+            (ProtocolType::Kitty, "auto", None, "a=p"),
+            (ProtocolType::Halfblocks, "auto", None, "█"),
+            (ProtocolType::Sixel, "auto", None, ";0q\""),
+            (ProtocolType::Iterm2, "auto", None, "\x1b]1337;File="),
+            (ProtocolType::Halfblocks, "img", Some("kitty"), "a=p"),
+            (ProtocolType::Kitty, "img", Some("sixel"), ";0q\""),
+            (ProtocolType::Kitty, "ascii", None, "@"),
+        ] {
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(protocol);
+            let mut words = vec![
+                "pokington",
+                "art",
+                "Mew",
+                "--mode",
+                mode,
+                "--width",
+                "original",
+                "--color",
+                "never",
+            ];
+            if let Some(forced) = forced {
+                words.extend(["--protocol", forced]);
+            }
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = command::run(
+                words,
+                || {
+                    Ok(Runtime::new(store.clone(), StdRng::seed_from_u64(1))
+                        .with_terminal(Terminal {
+                            is_terminal: true,
+                            unicode: true,
+                            ..Terminal::default()
+                        })
+                        .with_picker(picker)
+                        .with_kitty_placement(placement))
+                },
+                &mut stdout,
+                &mut stderr,
+            )
+            .await;
+            assert_eq!(
+                code,
+                0,
+                "{placement:?} {protocol:?} {mode}: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_eq!(stderr, b"");
+            let text = String::from_utf8(stdout).unwrap();
+            let kitty = marker == "a=p";
+            assert_eq!(
+                text.contains("a=p"),
+                kitty && placement == KittyPlacement::Standard
+            );
+            assert_eq!(
+                text.contains("U=1"),
+                kitty && placement == KittyPlacement::Unicode
+            );
+            if !kitty {
+                assert!(text.contains(marker), "{protocol:?}: {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn zellij_stdio_child() {
+    let Some(path) = std::env::var_os("POKINGTON_TEST_ZELLIJ_STORE") else {
+        return;
+    };
+    let code = command::run(
+        [
+            "pokington",
+            "art",
+            "Mew",
+            "--width",
+            "original",
+            "--color",
+            "never",
+            "--name",
+        ],
+        || {
+            Ok(Runtime::new(
+                Store::at(PathBuf::from(path))?,
+                StdRng::seed_from_u64(1),
+            ))
+        },
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await;
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn zellij_stdio_combines_real_stream_checks_environment_and_capability_queries() {
+    use nix::pty::{Winsize, openpty};
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        process::Stdio,
+    };
+
+    let temp = Temp::new().unwrap();
+    let store = temp.install().unwrap();
+    install_artwork(&store).unwrap();
+    for kitty in [true, false] {
+        let pty = openpty(
+            Some(&Winsize {
+                ws_col: 80,
+                ws_row: 24,
+                ws_xpixel: 800,
+                ws_ypixel: 480,
+            }),
+            None,
+        )
+        .unwrap();
+        let mut master = File::from(pty.master);
+        let slave = File::from(pty.slave);
+        let mut before = rustix::termios::tcgetattr(&slave).unwrap();
+        let input = slave.try_clone().unwrap();
+        let output = slave.try_clone().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut replied = false;
+            let mut buffer = [0; 8192];
+            loop {
+                match master.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        captured.extend_from_slice(&buffer[..count]);
+                        if !replied && captured.windows(4).any(|part| part == b"\x1b[5n") {
+                            if kitty {
+                                master.write_all(b"\x1b_Gi=31;OK\x1b\\").unwrap();
+                            }
+                            master.write_all(b"\x1b[6;20;10t\x1b[0n").unwrap();
+                            replied = true;
+                        }
+                    }
+                    Err(error) if error.raw_os_error() == Some(5) => break,
+                    Err(error) => panic!("terminal peer: {error}"),
+                }
+            }
+            captured
+        });
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "zellij_stdio_child", "--quiet", "--nocapture"])
+            .env("POKINGTON_TEST_ZELLIJ_STORE", store.root())
+            .env("ZELLIJ", "0")
+            .env("TERM", "xterm-256color")
+            .env("TERM_PROGRAM", "unrecognised-client")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_ALL", "en_US.UTF-8")
+            .env_remove("TMUX")
+            .env_remove("STY")
+            .env_remove("WEZTERM_EXECUTABLE")
+            .env_remove("KONSOLE_VERSION")
+            .env_remove("LC_TERMINAL")
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let mut after = rustix::termios::tcgetattr(&slave).unwrap();
+        // PENDIN records kernel input reprocessing rather than an application setting.
+        before
+            .local_modes
+            .remove(rustix::termios::LocalModes::PENDIN);
+        after
+            .local_modes
+            .remove(rustix::termios::LocalModes::PENDIN);
+        assert_eq!(after.local_modes, before.local_modes);
+        assert_eq!(after.input_modes, before.input_modes);
+        assert_eq!(after.output_modes, before.output_modes);
+        assert_eq!(after.control_modes, before.control_modes);
+        drop(slave);
+        let captured = peer.join().unwrap();
+        let text = String::from_utf8(captured).unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{text}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(text.contains("\x1b[5n"));
+        assert_eq!(text.contains("a=p"), kitty, "{text}");
+        assert!(!text.contains("U=1") && !text.contains('\u{10eeee}'));
+        assert!(text.contains("Mew (Charizard)"));
+        if !kitty {
+            assert!(text.contains('█'));
+        }
+    }
+}

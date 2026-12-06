@@ -1,6 +1,7 @@
-//! Inline output using ratatui-image's capability detection and protocol encoders.
+//! Inline output using ratatui-image detection/encoders and standard Kitty placement for Zellij.
 
 use crate::art::{Geometry, Width};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, RgbaImage};
 use ratatui::{
     buffer::{Buffer, CellDiffOption},
@@ -10,7 +11,10 @@ use ratatui::{
 };
 use ratatui_image::{
     Image, Resize,
-    picker::{Picker, ProtocolType, cap_parser::QueryStdioOptions},
+    picker::{
+        Picker, ProtocolType,
+        cap_parser::{Parser, QueryStdioOptions},
+    },
     protocol::Protocol,
 };
 use serde::Serialize;
@@ -19,6 +23,26 @@ use std::{
     io::{self, IsTerminal, Write},
     time::Duration,
 };
+
+/// Placement compatibility, independent of the terminal's detected image protocol.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum KittyPlacement {
+    #[default]
+    Unicode,
+    Standard,
+}
+
+impl KittyPlacement {
+    /// Zellij sets `ZELLIJ=0`; presence selects placement, not graphics support.
+    #[must_use]
+    pub fn from_env() -> Self {
+        if std::env::var_os("ZELLIJ").is_some() {
+            Self::Standard
+        } else {
+            Self::Unicode
+        }
+    }
+}
 
 /// Query capabilities through ratatui-image only when both streams are the same terminal.
 ///
@@ -132,6 +156,21 @@ impl NativeFrame {
         geometry: Geometry,
         picker: &Picker,
     ) -> io::Result<Self> {
+        Self::render_with_placement(image, width, geometry, picker, KittyPlacement::Unicode)
+    }
+
+    /// Render with standard Kitty placement where Unicode placements are unsupported.
+    /// Other protocols retain their library encoder regardless of the placement choice.
+    ///
+    /// # Errors
+    /// Returns the same preparation and encoding errors as [`Self::render`].
+    pub fn render_with_placement(
+        image: &RgbaImage,
+        width: Width,
+        geometry: Geometry,
+        picker: &Picker,
+        placement: KittyPlacement,
+    ) -> io::Result<Self> {
         if picker.protocol_type() == ProtocolType::Halfblocks {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -170,7 +209,11 @@ impl NativeFrame {
             u16::try_from(prepared.height().div_ceil(u32::from(font.height)))
                 .map_err(io::Error::other)?,
         );
-        if picker.protocol_type() == ProtocolType::Kitty && (size.width > 297 || size.height > 297)
+        let standard =
+            picker.protocol_type() == ProtocolType::Kitty && placement == KittyPlacement::Standard;
+        if picker.protocol_type() == ProtocolType::Kitty
+            && !standard
+            && (size.width > 297 || size.height > 297)
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -180,6 +223,9 @@ impl NativeFrame {
         let prepared = DynamicImage::ImageRgba8(prepared);
         // Library crop/padding keeps original pixels exact and prevents cell rounding from scaling them.
         let padded = Resize::Crop(None).resize(&prepared, font, size, None);
+        if standard {
+            return Ok(Self::standard_kitty(&padded, size, geometry, picker));
+        }
         let protocol = picker
             .new_protocol(padded, size, Resize::Crop(None))
             .map_err(io::Error::other)?;
@@ -229,6 +275,61 @@ impl NativeFrame {
         })
     }
 
+    fn standard_kitty(
+        image: &DynamicImage,
+        size: Size,
+        geometry: Geometry,
+        picker: &Picker,
+    ) -> Self {
+        // Keep each placement one row tall so normal newlines handle viewport overflow
+        // and scrollback, including original images taller or wider than the pane.
+        let id = rand::random_range(1..=u32::MAX);
+        let rgba = image.to_rgba8();
+        let chunks = rgba.as_raw().chunks(3072);
+        let chunk_count = chunks.len();
+        let mut encoded = String::new();
+        for (index, chunk) in chunks.enumerate() {
+            let more = u8::from(index.saturating_add(1) < chunk_count);
+            let header = if index == 0 {
+                format!(
+                    "q=2,a=t,f=32,t=d,i={id},s={},v={},m={more}",
+                    image.width(),
+                    image.height()
+                )
+            } else {
+                format!("q=2,m={more}")
+            };
+            kitty_command(
+                &mut encoded,
+                &header,
+                &STANDARD.encode(chunk),
+                picker.tmux_detected(),
+            );
+        }
+        let columns = u32::from(size.width).min(geometry.columns);
+        let height = u32::from(picker.font_size().height);
+        let width = columns.saturating_mul(u32::from(picker.font_size().width));
+        encoded.push('\r');
+        for row in 0..size.height {
+            let y = u32::from(row).saturating_mul(height);
+            let header =
+                format!("q=2,a=p,i={id},C=1,x=0,y={y},w={width},h={height},c={columns},r=1");
+            kitty_command(&mut encoded, &header, "", picker.tmux_detected());
+            encoded.push_str("\x1b[0m\r\n");
+        }
+        Self {
+            report: FrameReport {
+                protocol: "Kitty (standard placement)".into(),
+                payload_width: image.width(),
+                payload_height: image.height(),
+                image_columns: size.width,
+                image_rows: size.height,
+                encoded_bytes: encoded.len(),
+            },
+            bytes: encoded.into_bytes(),
+        }
+    }
+
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -253,4 +354,12 @@ impl NativeFrame {
         }
         Ok(())
     }
+}
+
+fn kitty_command(encoded: &mut String, header: &str, payload: &str, tmux: bool) {
+    let (start, escape, end) = Parser::tmux_start_escape_end(tmux);
+    let _ = write!(
+        encoded,
+        "{start}{escape}_G{header};{payload}{escape}\\{end}"
+    );
 }
