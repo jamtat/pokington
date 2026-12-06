@@ -171,6 +171,8 @@ pokington art Mew --mode img --protocol kitty
 
 Use `--protocol kitty|sixel|iterm2` with explicit `--mode img` to select a protocol your terminal supports. With `--mode img` alone, Pokington detects the protocol and reports an error if detection finds none.
 
+Kitty images inside Zellij use a compatibility workaround automatically after protocol detection; see [Zellij compatibility](docs/20261107-artwork-usage.md#zellij-compatibility--2026-12-06) for requirements, troubleshooting and upstream status.
+
 When piped or redirected, `auto` produces plain, uncoloured ASCII by default:
 
 ```sh
@@ -266,7 +268,7 @@ Help and version commands work without downloading data. Requested names and art
 
 ## Development
 
-Install the pinned nextest version with Cargo from the repository directory:
+Nextest is required by the commit hooks and CI. The minimum version is declared in `.config/nextest.toml`; install the pinned version from the repository directory:
 
 ```sh
 cargo install-nextest

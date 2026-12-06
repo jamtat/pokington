@@ -533,13 +533,7 @@ fn extract_hub_table_artwork(
             if label.is_empty() {
                 return Err(error(format!("artwork lacks form label: {url}")));
             }
-            record_artwork(
-                &mut artwork,
-                label.clone(),
-                url.clone(),
-                section.clone(),
-                slot,
-            );
+            record_artwork(&mut artwork, label.clone(), url, section.clone(), slot);
         }
     }
     add_unlabelled_evolution(&mut artwork, unlabelled_evolution);

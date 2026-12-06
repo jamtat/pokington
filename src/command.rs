@@ -251,6 +251,7 @@ pub struct Runtime<R> {
     rng: R,
     terminal: Terminal,
     picker: Option<ratatui_image::picker::Picker>,
+    kitty_placement: crate::inline_image::KittyPlacement,
 }
 impl<R: Rng + Send> Runtime<R> {
     #[must_use]
@@ -261,6 +262,7 @@ impl<R: Rng + Send> Runtime<R> {
             rng,
             terminal: Terminal::from_stdio(),
             picker: None,
+            kitty_placement: crate::inline_image::KittyPlacement::from_env(),
         }
     }
 
@@ -273,6 +275,15 @@ impl<R: Rng + Send> Runtime<R> {
     #[must_use]
     pub fn with_picker(mut self, picker: ratatui_image::picker::Picker) -> Self {
         self.picker = Some(picker);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_kitty_placement(
+        mut self,
+        placement: crate::inline_image::KittyPlacement,
+    ) -> Self {
+        self.kitty_placement = placement;
         self
     }
 
@@ -314,11 +325,12 @@ impl<R: Rng + Send> Runtime<R> {
         }
         match picker {
             Ok(picker) if picker.protocol_type() != ProtocolType::Halfblocks => {
-                match crate::inline_image::NativeFrame::render(
+                match crate::inline_image::NativeFrame::render_with_placement(
                     image,
                     width,
                     self.terminal.geometry,
                     &picker,
+                    self.kitty_placement,
                 ) {
                     Ok(frame) => Ok(Some(frame)),
                     Err(error) if mode == Mode::Auto && error.kind() == ErrorKind::Unsupported => {

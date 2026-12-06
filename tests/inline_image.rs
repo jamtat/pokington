@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{Rgba, RgbaImage};
 use pokington::{
     art::{Geometry, Width},
-    inline_image::NativeFrame,
+    inline_image::{KittyPlacement, NativeFrame},
 };
 use ratatui_image::picker::{Picker, ProtocolType};
 use std::collections::BTreeMap;
@@ -189,6 +189,181 @@ fn interrupted_inline_output_cancels_escape_and_restores_style() {
     let mut writer = write_fault::FailOnce::inside_first_apc(Vec::new(), frame.bytes()).unwrap();
     assert!(frame.write_to(&mut writer).is_err());
     assert!(writer.report().injected && writer.report().cleanup_complete);
+}
+
+fn kitty_commands(frame: &NativeFrame) -> Option<Vec<(BTreeMap<String, String>, &str)>> {
+    std::str::from_utf8(frame.bytes())
+        .ok()?
+        .split("\x1b_G")
+        .skip(1)
+        .map(|part| {
+            let (command, _) = part.split_once("\x1b\\")?;
+            let (header, payload) = command.split_once(';')?;
+            let fields = header
+                .split(',')
+                .map(|field| {
+                    let (key, value) = field.split_once('=')?;
+                    Some((key.to_owned(), value.to_owned()))
+                })
+                .collect::<Option<_>>()?;
+            Some((fields, payload))
+        })
+        .collect()
+}
+
+#[test]
+fn standard_kitty_preserves_payload_pixels_and_places_exact_source_rows() {
+    let image = calibration::calibration_image();
+    let geometry = Geometry {
+        columns: 10,
+        rows: 4,
+        ..Geometry::default()
+    };
+    for width in [Width::Original, Width::Fit, Width::Columns(8)] {
+        let frame = NativeFrame::render_with_placement(
+            &image,
+            width,
+            geometry,
+            &picker(ProtocolType::Kitty),
+            KittyPlacement::Standard,
+        )
+        .unwrap();
+        let reference =
+            NativeFrame::render(&image, width, geometry, &picker(ProtocolType::Kitty)).unwrap();
+        let (header, bytes) = kitty_pixels(&frame).unwrap();
+        let (_, reference_bytes) = kitty_pixels(&reference).unwrap();
+        assert_eq!(bytes, reference_bytes, "{width:?}");
+        assert_eq!(header["a"], "t");
+        assert_eq!(header["f"], "32");
+        assert_eq!(header["t"], "d");
+        assert_eq!(header["s"], frame.report.payload_width.to_string());
+        assert_eq!(header["v"], frame.report.payload_height.to_string());
+        assert_ne!(header["i"], "0");
+        let commands = kitty_commands(&frame).unwrap();
+        let transmissions: Vec<_> = commands
+            .iter()
+            .filter(|(_, payload)| !payload.is_empty())
+            .collect();
+        assert!(transmissions.len() > 1);
+        for (index, (fields, payload)) in transmissions.iter().enumerate() {
+            assert!(payload.len() <= 4096);
+            assert_eq!(payload.len() % 4, 0);
+            assert_eq!(fields["q"], "2");
+            assert_eq!(
+                fields["m"],
+                if index + 1 == transmissions.len() {
+                    "0"
+                } else {
+                    "1"
+                }
+            );
+        }
+        let placements: Vec<_> = commands
+            .iter()
+            .filter(|(fields, _)| fields.get("a").is_some_and(|a| a == "p"))
+            .collect();
+        assert_eq!(placements.len(), usize::from(frame.report.image_rows));
+        for (row, (fields, payload)) in placements.iter().enumerate() {
+            assert_eq!(*payload, "");
+            assert_eq!(fields["i"], header["i"]);
+            assert_eq!(fields["q"], "2");
+            assert_eq!(fields["C"], "1");
+            assert_eq!(fields["x"], "0");
+            assert_eq!(fields["y"], (row * 20).to_string());
+            assert_eq!(
+                fields["w"],
+                u32::from(frame.report.image_columns)
+                    .min(10)
+                    .saturating_mul(10)
+                    .to_string()
+            );
+            assert_eq!(fields["h"], "20");
+            assert_eq!(
+                fields["c"],
+                u32::from(frame.report.image_columns).min(10).to_string()
+            );
+            assert_eq!(fields["r"], "1");
+        }
+        let text = std::str::from_utf8(frame.bytes()).unwrap();
+        assert_eq!(text.matches("\r\n").count(), placements.len());
+        assert!(text.ends_with("\x1b[0m\r\n"));
+        assert!(!text.contains("U=1") && !text.contains('\u{10eeee}'));
+        assert!(!text.contains("\x1b7") && !text.contains("\x1b8"));
+        assert!(!text.contains("\x1b[?1049"));
+    }
+}
+
+#[test]
+fn standard_kitty_handles_tall_images_and_independent_frames_and_write_failure() {
+    let image = RgbaImage::from_pixel(10, 6000, Rgba([19, 47, 231, 128]));
+    let geometry = Geometry {
+        columns: 1,
+        rows: 3,
+        ..Geometry::default()
+    };
+    let frame = NativeFrame::render_with_placement(
+        &image,
+        Width::Original,
+        geometry,
+        &picker(ProtocolType::Kitty),
+        KittyPlacement::Standard,
+    )
+    .unwrap();
+    let next = NativeFrame::render_with_placement(
+        &image,
+        Width::Original,
+        geometry,
+        &picker(ProtocolType::Kitty),
+        KittyPlacement::Standard,
+    )
+    .unwrap();
+    let (header, bytes) = kitty_pixels(&frame).unwrap();
+    let (next_header, _) = kitty_pixels(&next).unwrap();
+    assert_eq!(bytes, image.as_raw().as_slice());
+    assert_ne!(header["i"], next_header["i"]);
+    assert_eq!(frame.report.image_rows, 300);
+    assert_eq!(
+        std::str::from_utf8(frame.bytes())
+            .unwrap()
+            .matches("\r\n")
+            .count(),
+        300
+    );
+    let mut writer = write_fault::FailOnce::inside_first_apc(Vec::new(), frame.bytes()).unwrap();
+    assert!(frame.write_to(&mut writer).is_err());
+    assert!(writer.report().injected && writer.report().cleanup_complete);
+}
+
+#[test]
+fn kitty_placement_environment_child() {
+    let Ok(expected) = std::env::var("POKINGTON_TEST_PLACEMENT") else {
+        return;
+    };
+    assert_eq!(format!("{:?}", KittyPlacement::from_env()), expected);
+}
+
+#[test]
+fn zellij_zero_selects_standard_placement_and_absence_keeps_unicode() {
+    for (value, expected) in [
+        (Some("0"), "Standard"),
+        (Some(""), "Standard"),
+        (None, "Unicode"),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "kitty_placement_environment_child", "--quiet"])
+            .env("POKINGTON_TEST_PLACEMENT", expected)
+            .env_remove("ZELLIJ");
+        if let Some(value) = value {
+            child.env("ZELLIJ", value);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }
 
 #[test]

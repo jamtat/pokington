@@ -64,6 +64,8 @@ Art should be printed with ratatui-image if img used. Try and autodetect the bes
 
 2026-11-19 native protocol correction. `--protocol kitty|sixel|iterm2` requires explicit `--mode img`. It selects the encoder after Picker acquisition, even when detection selects a different protocol or finds none. The earlier error on missing detected support applies to `--mode img` without an override. When the caller supplies `--protocol`, the terminal may silently ignore unsupported graphics sequences. Native output requires matching terminal stdin and stdout and keeps the Picker's cell sizing and tmux handling. See the [native artwork protocol design](20261119-art-protocol-design.md).
 
+2026-12-06 Zellij placement correction. The library-only encoding rule has a compatibility exception for Kitty inside Zellij: presence of `ZELLIJ` (normally `0`) selects standard placement after the Picker selects Kitty, including explicit Kitty overrides. Automatic mode still requires detected protocol support; the environment variable alone does not establish it. Reuse the existing crop, resize, cell padding, stream checks and output cleanup. Transmit RGBA in chunks and place individual source rows with explicit cursor movement, preserving transparency and original pixels. Keep the normal encoders for non-Zellij Kitty, Sixel and iTerm2. Document environment limitations and upstream status; see the [Zellij design](20261206-zellij-art-design.md).
+
 When downscaling/upscaling use appropriate sampling in every display mode.
 
 ### Shared command behavior

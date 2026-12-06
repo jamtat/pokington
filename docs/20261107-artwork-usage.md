@@ -45,6 +45,16 @@ Native detection and encoding use ratatui-image Picker and its Kitty, Sixel and 
 
 With `--protocol`, Pokington uses the requested encoder and keeps the Picker's cell sizing and tmux handling. Native images still require stdin and stdout on the same terminal. The receiving terminal can ignore graphics sequences it does not support.
 
+## Zellij compatibility — 2026-12-06
+
+The preceding description of library-only native encoding has one compatibility exception: Zellij 0.46.0 rejects the Unicode placements used by ratatui-image's Kitty encoder. Pokington uses standard Kitty placement when `ZELLIJ` is present and Picker selects Kitty, including after an explicit `--mode img --protocol kitty` override. Zellij normally sets `ZELLIJ=0`; its presence identifies the environment, while the terminal probe establishes protocol support in automatic mode. Matching terminal stdin/stdout and the host terminal's Kitty graphics support remain necessary. `auto` retains text fallback when no native protocol is detected. Sixel/iTerm2 and ordinary Kitty output outside Zellij retain their existing encoders.
+
+No extra flag is required: run `pokington art Mew` normally inside the pane. If an SSH connection loses the Zellij environment variable, `ZELLIJ=0 pokington art Mew` selects standard placement for that invocation while retaining capability detection. Missing or stale environment variables can affect placement selection. An explicit protocol remains the caller's assertion of protocol support; it cannot make an unsupported terminal display images.
+
+Standard output uploads the prepared RGBA image in bounded chunks and places one source row per terminal row, with explicit newlines leaving the cursor below the image. It retains alpha and original pixels and permits scrolling of artwork taller than the pane. Image identifiers are randomly selected and nonzero to reduce collisions with previous invocations; images are not deleted at command exit. This requires actual visual validation in Zellij in addition to payload tests.
+
+As checked on 2026-12-06, [Zellij PR #5878](https://github.com/zellij-org/zellij/pull/5878) (superseding [#5531](https://github.com/zellij-org/zellij/pull/5531)) and [ratatui-image issue #207](https://github.com/ratatui/ratatui-image/issues/207) remain open. [Zellij 0.46.0 source](https://github.com/zellij-org/zellij/blob/v0.46.0/zellij-server/src/panes/kitty_graphics/parser.rs#L478-L488) explicitly rejects `U=1`. Review removal when a released upstream fix has been verified; standard placements remain compatible with future Unicode support, so no guessed version cutoff is used. See the [design](20261206-zellij-art-design.md) and [implementation plan](20261206-zellij-art-plan.md).
+
 ## Acceptance evidence
 
 Automated PTY/protocol tests verify dimensions, source-pixel preservation, fallback, terminal-setting restoration and cleanup after failed writes. They do not establish actual visual/platform acceptance. Run the following in a real image-capable terminal, locally or over SSH to exercise the real command runner against the existing isolated complete store:
