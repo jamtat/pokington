@@ -44,9 +44,8 @@ jobs:
           persist-credentials: false
           ref: main
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
-        with:
-          toolchain: "1.100.1"
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
       - name: Validate release version and resolve source
         id: version
         env:
